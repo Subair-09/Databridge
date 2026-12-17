@@ -1,0 +1,149 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: databridge-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-databridge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-databridge_secure_password}
+      POSTGRES_DB: ${POSTGRES_DB:-databridge}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-databridge} -d ${POSTGRES_DB:-databridge}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: databridge-redis
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: databridge-backend
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-databridge}:${POSTGRES_PASSWORD:-databridge_secure_password}@postgres:5432/${POSTGRES_DB:-databridge}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      EXPORT_STORAGE_DIR: /app/storage/exports
+      TEMP_WORK_DIR: /app/storage/tmp
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - export_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  celery-worker:
+    build:
+      context: .
+      dockerfile: workers/Dockerfile
+    container_name: databridge-worker
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-databridge}:${POSTGRES_PASSWORD:-databridge_secure_password}@postgres:5432/${POSTGRES_DB:-databridge}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      EXPORT_STORAGE_DIR: /app/storage/exports
+      TEMP_WORK_DIR: /app/storage/tmp
+    volumes:
+      - ./backend:/app
+      - export_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  celery-beat:
+    build:
+      context: .
+      dockerfile: workers/Dockerfile
+    container_name: databridge-beat
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-databridge}:${POSTGRES_PASSWORD:-databridge_secure_password}@postgres:5432/${POSTGRES_DB:-databridge}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      EXPORT_STORAGE_DIR: /app/storage/exports
+      TEMP_WORK_DIR: /app/storage/tmp
+    volumes:
+      - export_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    entrypoint: ["celery", "-A", "app.workers.celery_app:celery_app", "beat", "--loglevel=info"]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: /api
+    container_name: databridge-frontend
+    depends_on:
+      - backend
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: databridge-nginx
+    ports:
+      - "80:80"
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infrastructure/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - frontend
+      - backend
+
+  # Optional local test profile for end-to-end MongoDB -> MySQL verification
+  test-mongo:
+    image: mongo:7
+    container_name: databridge-test-mongo
+    profiles: ["test-dbs"]
+    ports:
+      - "27017:27017"
+
+  test-mysql:
+    image: mysql:8.4
+    container_name: databridge-test-mysql
+    profiles: ["test-dbs"]
+    environment:
+      MYSQL_ROOT_PASSWORD: testrootpassword
+      MYSQL_DATABASE: databridge_import_test
+    ports:
+      - "3306:3306"
+
+volumes:
+  postgres_data:
+  redis_data:
+  export_storage:

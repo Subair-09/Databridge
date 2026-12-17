@@ -1,0 +1,117 @@
+name: DataBridge CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  backend-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: databridge
+          POSTGRES_PASSWORD: databridge_ci_password
+          POSTGRES_DB: databridge_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_password
+          MYSQL_DATABASE: databridge_import_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run Alembic migrations against PostgreSQL
+        env:
+          DATABASE_URL: postgresql+psycopg://databridge:databridge_ci_password@localhost:5432/databridge_test
+          SECRET_KEY: ci-test-secret-key-not-for-production-use-only
+        run: alembic upgrade head
+      - name: Run pytest suite
+        env:
+          DATABASE_URL: postgresql+psycopg://databridge:databridge_ci_password@localhost:5432/databridge_test
+          REDIS_URL: redis://localhost:6379/0
+          SECRET_KEY: ci-test-secret-key-not-for-production-use-only
+          TEST_MONGO_URI: mongodb://localhost:27017/
+          TEST_MYSQL_HOST: 127.0.0.1
+          TEST_MYSQL_PASSWORD: ci_root_password
+        run: pytest -v --tb=short
+
+  frontend-test-and-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package.json
+      - name: Install frontend dependencies
+        run: npm ci || npm install
+      - name: Type-check TypeScript
+        run: npx tsc --noEmit
+      - name: Run frontend Vitest suite
+        run: npm test -- --run
+      - name: Build production bundle
+        run: npm run build
+
+  docker-build-check:
+    needs: [backend-test, frontend-test-and-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Docker Compose files
+        run: |
+          cp .env.example .env
+          docker compose config -q
+      - name: Build Backend Docker image
+        run: docker build -t databridge-backend:ci ./backend
+      - name: Build Worker Docker image
+        run: docker build -t databridge-worker:ci -f ./workers/Dockerfile .
+      - name: Build Frontend Docker image
+        run: docker build -t databridge-frontend:ci ./frontend
